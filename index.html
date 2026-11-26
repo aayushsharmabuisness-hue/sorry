@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Sorry Flight</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; user-select:none; -webkit-user-select:none; }
+  html, body { width:100%; height:100%; overflow:hidden; background:#1d2b53; font-family:system-ui, Roboto, sans-serif; touch-action:none; }
+  canvas { display:block; margin:0 auto; touch-action:none; }
+  .screen { position:fixed; inset:0; display:none; flex-direction:column; align-items:center; justify-content:center; gap:22px; padding:24px; text-align:center; color:#fff; }
+  .screen.show { display:flex; }
+  #winScreen  { background:linear-gradient(#ff7aa8, #8e4ec6); }
+  #loseScreen { background:linear-gradient(#3a1c4a, #12081c); }
+  .screen img { max-width:90%; max-height:52vh; border-radius:20px; box-shadow:0 12px 40px rgba(0,0,0,.4); }
+  .screen h1 { font-size:clamp(28px, 8vw, 46px); line-height:1.2; text-shadow:0 3px 10px rgba(0,0,0,.4); }
+  button { font:700 20px system-ui, sans-serif; padding:14px 38px; border:0; border-radius:50px; background:#fff; color:#5b2a86; }
+  button:disabled { opacity:.4; }
+</style>
+</head>
+<body>
+
+<canvas id="game"></canvas>
+
+<div class="screen" id="winScreen">
+  <img id="winImg" src="win.png" alt="" onerror="this.style.display='none'">
+  <h1>You are forgiven</h1>
+  <button>Play again</button>
+</div>
+
+<div class="screen" id="loseScreen">
+  <img id="loseImg" src="lose.png" alt="" onerror="this.style.display='none'">
+  <h1>How dare you hurt babes</h1>
+  <button>Try again</button>
+</div>
+
+<audio id="music" src="music.mp3" loop preload="auto"></audio>
+
+<script>
+// ===== SETTINGS (change these if you like) =====
+const FILES = { bird: "bird.png" };   // win.png, lose.png, music.mp3 are set in the HTML above
+const TOTAL      = 25;    // obstacles needed to win
+const GAP        = 230;   // opening size (bigger = easier)
+const SPEED      = 170;   // scroll speed (smaller = easier)
+const SPACING    = 290;   // distance between obstacles
+const GRAVITY    = 1300;
+const FLAP       = -400;
+const BIRD_SIZE  = 62;    // drawn size of your bird image
+const HIT_RADIUS = 21;    // hitbox (smaller = more forgiving)
+
+// ===== SETUP =====
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const music = document.getElementById("music");
+const winScreen = document.getElementById("winScreen");
+const loseScreen = document.getElementById("loseScreen");
+
+const H = 800;              // virtual height; everything scales from this
+const GROUND = 90;
+const PIPE_W = 84;
+let W = 450, scale = 1;
+
+function resize() {
+  const cssH = window.innerHeight;
+  const cssW = Math.min(window.innerWidth, cssH * 0.75);
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);   // sharp on HD screens
+  canvas.style.width = cssW + "px";
+  canvas.style.height = cssH + "px";
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  scale = canvas.height / H;
+  W = canvas.width / scale;
+}
+window.addEventListener("resize", resize);
+resize();
+
+const birdImg = new Image();
+let birdReady = false;
+birdImg.onload = () => birdReady = true;
+birdImg.src = FILES.bird;
+
+// ===== STOCK SOUNDS (generated, no files needed) =====
+let audioCtx = null;
+function tone(freq, start, length, type = "sine", volume = 0.25, endFreq) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime + start;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  if (endFreq) osc.frequency.exponentialRampToValueAtTime(endFreq, t + length);
+  gain.gain.setValueAtTime(volume, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + length);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(t);
+  osc.stop(t + length);
+}
+const flapSound  = () => tone(420, 0, 0.09, "sine", 0.12, 700);
+const pointSound = () => { tone(880, 0, 0.08); tone(1320, 0.08, 0.12); };
+const winSound   = () => [523, 659, 784, 1047, 784, 1047].forEach((f, i) => tone(f, i * 0.14, i === 5 ? 0.7 : 0.2, "triangle", 0.35));
+const loseSound  = () => [392, 330, 262, 196].forEach((f, i) => tone(f, i * 0.22, 0.35, "sawtooth", 0.18, f * 0.9));
+
+function startAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!audioCtx && AC) audioCtx = new AC();
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+  if (music.paused) music.play().catch(() => {});   // browsers need a tap first
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) music.pause();
+  else if (state !== "ready") music.play().catch(() => {});
+});
+
+// ===== GAME STATE =====
+let state, bird, pipes, score, distance, finishX, time = 0;
+
+function reset() {
+  state = "ready";
+  bird = { y: H * 0.45, v: 0 };
+  score = 0;
+  distance = 0;
+  pipes = [];
+  let last = H * 0.42;
+  for (let i = 0; i < TOTAL; i++) {
+    // keep neighbouring openings reachable
+    const y = Math.max(190, Math.min(H - GROUND - 190, last + (Math.random() - 0.5) * 260));
+    pipes.push({ x: 650 + i * SPACING, y, passed: false });
+    last = y;
+  }
+  finishX = pipes[TOTAL - 1].x + 520;
+  music.volume = 0.7;
+  winScreen.classList.remove("show");
+  loseScreen.classList.remove("show");
+}
+
+function flap() {
+  startAudio();
+  if (state === "ready") state = "playing";
+  if (state === "playing") { bird.v = FLAP; flapSound(); }
+}
+
+function end(won) {
+  state = won ? "won" : "lost";
+  music.volume = 0.2;   // keep looping, but let the effect be heard
+  won ? winSound() : loseSound();
+  const screen = won ? winScreen : loseScreen;
+  const button = screen.querySelector("button");
+  button.disabled = true;
+  setTimeout(() => {
+    screen.classList.add("show");
+    setTimeout(() => button.disabled = false, 800);   // avoids accidental taps
+  }, won ? 150 : 500);
+}
+
+canvas.addEventListener("pointerdown", e => { e.preventDefault(); flap(); });
+window.addEventListener("keydown", e => { if (e.code === "Space" && !e.repeat) flap(); });
+document.querySelectorAll("button").forEach(b => b.addEventListener("click", () => { reset(); startAudio(); }));
+
+// ===== UPDATE =====
+const birdX = () => W * 0.28;
+
+function hitsRect(x, y, w, h) {
+  const cx = Math.max(x, Math.min(birdX(), x + w));
+  const cy = Math.max(y, Math.min(bird.y, y + h));
+  return Math.hypot(birdX() - cx, bird.y - cy) < HIT_RADIUS;
+}
+
+function update(dt) {
+  time += dt;
+  if (state === "ready") { bird.y = H * 0.45 + Math.sin(time * 4) * 8; return; }
+  if (state !== "playing") return;
+
+  bird.v = Math.min(bird.v + GRAVITY * dt, 620);
+  bird.y += bird.v * dt;
+  distance += SPEED * dt;
+
+  if (bird.y < HIT_RADIUS) { bird.y = HIT_RADIUS; bird.v = 0; }
+  if (bird.y > H - GROUND - HIT_RADIUS) return end(false);
+
+  // world x -> screen x (the first obstacle starts the same way on every phone)
+  for (const p of pipes) {
+    const x = p.x - distance + birdX() - 100;
+    if (hitsRect(x, -50, PIPE_W, p.y - GAP / 2 + 50) ||
+        hitsRect(x, p.y + GAP / 2, PIPE_W, H - GROUND - p.y - GAP / 2)) return end(false);
+    if (!p.passed && x + PIPE_W < birdX() - HIT_RADIUS) { p.passed = true; score++; pointSound(); }
+  }
+  if (distance + 100 >= finishX && score === TOTAL) end(true);
+}
+
+// ===== DRAW =====
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBackground() {
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, "#5b6ee1");
+  sky.addColorStop(0.55, "#c58be0");
+  sky.addColorStop(1, "#ffc3a0");
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.fillStyle = "rgba(255,240,200,.9)";
+  ctx.beginPath(); ctx.arc(W * 0.78, 150, 46, 0, Math.PI * 2); ctx.fill();
+
+  ctx.fillStyle = "rgba(255,255,255,.65)";
+  for (let i = 0; i < 4; i++) {
+    const span = W + 240;
+    const x = ((i * 233 - distance * 0.2 - time * 8) % span + span) % span - 120;
+    const y = 90 + (i * 97) % 260;
+    ctx.beginPath();
+    ctx.arc(x, y, 26, 0, Math.PI * 2);
+    ctx.arc(x + 30, y - 12, 34, 0, Math.PI * 2);
+    ctx.arc(x + 64, y, 24, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  [["#8d6bc4", 0.3, 170, 130], ["#6a4c9c", 0.55, 100, 90]].forEach(([color, speed, height, r]) => {
+    ctx.fillStyle = color;
+    const offset = (distance * speed) % (r * 2);
+    for (let x = -offset; x < W + r * 2; x += r * 2) {
+      ctx.beginPath();
+      ctx.ellipse(x, H - GROUND, r * 1.3, height, 0, Math.PI, Math.PI * 2);
+      ctx.fill();
+    }
+  });
+}
+
+function drawPillar(x, y, h, capAtBottom) {
+  const g = ctx.createLinearGradient(x, 0, x + PIPE_W, 0);
+  g.addColorStop(0, "#d6336c");
+  g.addColorStop(0.35, "#ff8fb1");
+  g.addColorStop(1, "#a61e4d");
+  ctx.fillStyle = g;
+  ctx.fillRect(x + 6, y, PIPE_W - 12, h);
+  roundRect(x, capAtBottom ? y + h - 30 : y, PIPE_W, 30, 10);
+  ctx.fill();
+}
+
+function drawFinish() {
+  const x = finishX - distance + birdX() - 100;
+  if (x > W + 400) return;
+
+  const size = 18;   // checkered line
+  for (let row = 0; row * size < H - GROUND; row++) {
+    for (let col = 0; col < 2; col++) {
+      ctx.fillStyle = (row + col) % 2 ? "#111" : "#fff";
+      ctx.fillRect(x - size + col * size, row * size, size, Math.min(size, H - GROUND - row * size));
+    }
+  }
+
+  ctx.font = "900 120px system-ui, sans-serif";
+  const fontSize = Math.min(150, 120 * (W * 0.88) / ctx.measureText("SORRY").width);
+  ctx.font = "900 " + fontSize + "px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  ctx.lineWidth = 14;
+  ctx.strokeStyle = "#8a1244";
+  ctx.strokeText("SORRY", x, H * 0.3);
+  ctx.fillStyle = "#fff";
+  ctx.fillText("SORRY", x, H * 0.3);
+}
+
+function drawBird() {
+  ctx.save();
+  ctx.translate(birdX(), bird.y);
+  ctx.rotate(Math.max(-0.35, Math.min(0.9, bird.v / 700)));
+  if (birdReady) {
+    const k = BIRD_SIZE / Math.max(birdImg.width, birdImg.height);   // keeps proportions
+    const w = birdImg.width * k, h = birdImg.height * k;
+    ctx.drawImage(birdImg, -w / 2, -h / 2, w, h);
+  } else {
+    // placeholder until bird.png is added
+    ctx.fillStyle = "#ff3366";
+    ctx.beginPath();
+    ctx.moveTo(0, 24);
+    ctx.bezierCurveTo(-44, -6, -20, -38, 0, -14);
+    ctx.bezierCurveTo(20, -38, 44, -6, 0, 24);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function label(text, y, size) {
+  ctx.font = "800 " + size + "px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  ctx.lineWidth = size / 7;
+  ctx.strokeStyle = "rgba(40,10,60,.7)";
+  ctx.strokeText(text, W / 2, y);
+  ctx.fillStyle = "#fff";
+  ctx.fillText(text, W / 2, y);
+}
+
+function draw() {
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.imageSmoothingQuality = "high";
+  drawBackground();
+
+  for (const p of pipes) {
+    const x = p.x - distance + birdX() - 100;
+    if (x > W || x < -PIPE_W) continue;
+    drawPillar(x, 0, p.y - GAP / 2, true);
+    drawPillar(x, p.y + GAP / 2, H - GROUND - p.y - GAP / 2, false);
+  }
+  drawFinish();
+
+  ctx.fillStyle = "#4fb477";
+  ctx.fillRect(0, H - GROUND, W, GROUND);
+  ctx.fillStyle = "#7bd89a";
+  ctx.fillRect(0, H - GROUND, W, 18);
+  ctx.fillStyle = "#3a935d";
+  for (let x = -(distance % 40); x < W; x += 40) ctx.fillRect(x, H - GROUND + 18, 20, 10);
+
+  drawBird();
+  label(score + " / " + TOTAL, 60, 44);
+  if (state === "ready") label("Tap to fly", H * 0.62, 38);
+}
+
+// ===== LOOP (same speed on 60Hz, 90Hz and 120Hz phones) =====
+const STEP = 1 / 120;
+let previous = performance.now(), pending = 0;
+function loop(now) {
+  pending += Math.min((now - previous) / 1000, 0.1);
+  previous = now;
+  while (pending >= STEP) { update(STEP); pending -= STEP; }
+  draw();
+  requestAnimationFrame(loop);
+}
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
